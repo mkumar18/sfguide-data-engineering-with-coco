@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "dbt/models/**"
+      - ".github/workflows/pr-review.yml"
   workflow_dispatch:
 
 permissions:
@@ -30,8 +31,20 @@ jobs:
           fi
           mkdir -p ~/.snowflake
           key_file="$HOME/.snowflake/ci_rsa_key.p8"
-          printf '%s\n' "$SNOWFLAKE_PRIVATE_KEY" > "$key_file"
+          # Rebuild the PEM so pasted secrets with lost/CRLF/literal-\n line breaks still parse.
+          body="$(printf '%s' "$SNOWFLAKE_PRIVATE_KEY" \
+            | sed -e 's/\\n/ /g' -e 's/-----[A-Z ]*-----//g' | tr -d ' \r\n\t')"
+          {
+            echo "-----BEGIN PRIVATE KEY-----"
+            printf '%s' "$body" | fold -w 64
+            echo
+            echo "-----END PRIVATE KEY-----"
+          } > "$key_file"
           chmod 600 "$key_file"
+          if ! openssl pkey -in "$key_file" -noout 2>/dev/null; then
+            echo "::error::SNOWFLAKE_PRIVATE_KEY is not a valid unencrypted PKCS#8 private key"
+            exit 1
+          fi
           cat > ~/.snowflake/connections.toml <<EOF
           [default]
           account = "${SNOWFLAKE_ACCOUNT}"
@@ -70,18 +83,24 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run dbt-review agent
+        id: review
         run: |
           set +e
           cortex --print "Use the dbt-review agent to review the changes in this PR" \
             > review.md 2> review.err
           status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
           echo "cortex exit code: $status"
           cat review.err >&2
-          if [ ! -s review.md ]; then
+          if [ "$status" -ne 0 ] || [ ! -s review.md ]; then
             {
               echo "## dbt PR Review"
               echo
-              echo "The dbt-review agent produced no output (exit code $status). Check the workflow logs."
+              echo "The dbt-review agent failed (exit code $status). Last lines of its error output:"
+              echo
+              echo '```'
+              tail -n 40 review.err
+              echo '```'
             } > review.md
           fi
 
@@ -91,3 +110,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh pr comment "${{ github.event.pull_request.number }}" --body-file review.md
+
+      - name: Fail if the review did not run
+        if: steps.review.outputs.status != '0'
+        run: |
+          echo "::error::dbt-review agent exited with code ${{ steps.review.outputs.status }}"
+          exit 1
